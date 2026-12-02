@@ -420,6 +420,13 @@ class Overlay : Form
     int autoSkipCombo, autoLoop = 1;
     int[] keySlots = new int[] { 0x31, 0x32, 0x33, 0x34 };
     int keyCombo = 0x45, keyAlt = 0x12, keyNormal = 0x01;
+    // ---- 大招（ultimate）触发方式：两套键二选一 ----
+    // ultMode = 0 → Alt + 号位键（keyAlt + keySlots），老行为，默认
+    // ultMode = 1 → 直接按 F1~F4（ultKeys[号位-1]），不需要修饰键
+    // ultMode = 2 → 键盘不接管大招（页面上照常显示，到时自动跳过）
+    // ultKeys 里某一格 = 0 表示那个号位禁用；用一套时另一套留着也不会生效。
+    int ultMode = 0;
+    int[] ultKeys = new int[] { 0x70, 0x71, 0x72, 0x73 };
     int[] padSlots = new int[] { 0x4000, 0x8000, 0x2000, 0x1000 };
     int padCombo = 0x0080, padMod = 0x0040, padUltMod = 0x0080;
     int padPrev;
@@ -641,6 +648,11 @@ class Overlay : Form
                 keyCombo = J.I(root, "keyCombo", keyCombo);
                 keyAlt = J.I(root, "keyAlt", keyAlt);
                 keyNormal = J.I(root, "keyNormal", keyNormal);
+                if (root.ContainsKey("ultMode")) ultMode = Math.Max(0, Math.Min(2, J.I(root, "ultMode", ultMode)));
+                ultKeys = J.IA(root, "ultKeys", ultKeys);
+                if (ultKeys == null || ultKeys.Length != 4) ultKeys = new int[] { 0x70, 0x71, 0x72, 0x73 };
+                for (int ui = 0; ui < ultKeys.Length; ui++)
+                    if (ultKeys[ui] < 0 || ultKeys[ui] > 255) ultKeys[ui] = 0;
                 if (root.ContainsKey("normalGapMs")) normalGapMs = Math.Max(0, Math.Min(2000, J.I(root, "normalGapMs", normalGapMs)));
                 if (root.ContainsKey("delayBattle")) delayBattle = Math.Max(0, Math.Min(5000, J.I(root, "delayBattle", delayBattle)));
                 if (root.ContainsKey("delayCombo")) delayCombo = Math.Max(0, Math.Min(5000, J.I(root, "delayCombo", delayCombo)));
@@ -692,14 +704,15 @@ class Overlay : Form
                         pendingIdx = -1;
                         pendingFinish = false;
                     }
-                    Log(string.Format("payload steps={0} scale={1:0.##} heavyHoldMs={2} autoSkipCombo={3} keyNormal=0x{4:X2} normalGapMs={5}",
-                        steps.Count, scale, heavyHoldMs, autoSkipCombo, keyNormal, normalGapMs));
+                    Log(string.Format("payload steps={0} scale={1:0.##} heavyHoldMs={2} autoSkipCombo={3} keyNormal=0x{4:X2} normalGapMs={5} ultMode={6} ultKeys={7:X2},{8:X2},{9:X2},{10:X2}",
+                        steps.Count, scale, heavyHoldMs, autoSkipCombo, keyNormal, normalGapMs, ultMode, ultKeys[0], ultKeys[1], ultKeys[2], ultKeys[3]));
                     Log(string.Format("post-delay ms: battle={0} combo={1} ultimate={2} normal={3}", delayBattle, delayCombo, delayUltimate, delayNormal));
                 }
 
                 if (!root.ContainsKey("steps"))
-                    Log(string.Format("settings keyNormal=0x{0:X2} keySlots0=0x{1:X2} keyCombo=0x{2:X2} heavyHoldMs={3} holdMinMs={4} autoSkipCombo={5} scale={6:0.##} normalGapMs={7}",
-                        keyNormal, keySlots.Length > 0 ? keySlots[0] : 0, keyCombo, heavyHoldMs, holdMinMs, autoSkipCombo, scale, normalGapMs));
+                    Log(string.Format("settings keyNormal=0x{0:X2} keySlots0=0x{1:X2} keyCombo=0x{2:X2} heavyHoldMs={3} holdMinMs={4} autoSkipCombo={5} scale={6:0.##} normalGapMs={7} ultMode={8} ultKeys={9:X2},{10:X2},{11:X2},{12:X2}",
+                        keyNormal, keySlots.Length > 0 ? keySlots[0] : 0, keyCombo, heavyHoldMs, holdMinMs, autoSkipCombo, scale, normalGapMs,
+                        ultMode, ultKeys[0], ultKeys[1], ultKeys[2], ultKeys[3]));
 
                 var live = J.Obj(root.ContainsKey("live") ? root["live"] : null);
                 if (live != null) { /* 预留：实时覆盖 */ }
@@ -750,6 +763,13 @@ class Overlay : Form
         if (s.Kind == "heavy") return 0;
         if (s.Kind == "wait") return 0;
         if (s.Kind == "normal") return keyNormal;
+        if (s.Kind == "ultimate")
+        {
+            // 大招两套键：Alt+号位（keySlots）或 F1~F4（ultKeys），ultMode 决定用哪套
+            if (ultMode == 2 || s.Slot < 1) return 0;
+            if (ultMode == 1) return (s.Slot <= ultKeys.Length) ? ultKeys[s.Slot - 1] : 0;
+            return (s.Slot <= keySlots.Length) ? keySlots[s.Slot - 1] : 0;
+        }
         if (s.Slot >= 1 && s.Slot <= keySlots.Length) return keySlots[s.Slot - 1];
         return 0;
     }
@@ -789,6 +809,9 @@ class Overlay : Form
         if (vk == 0x10) return "Shift";
         if (vk == 0x20) return "空格";
         if (vk == 0x09) return "Tab";
+        if (vk == 0x0D) return "回车";
+        if (vk == 0x1B) return "Esc";
+        if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);
         return "0x" + vk.ToString("X2");
     }
 
@@ -798,7 +821,13 @@ class Overlay : Form
         if (s.Kind == "heavy") return "";
         if (s.Kind == "wait") return "";
         if (s.Kind == "normal") return VkName(keyNormal);
-        if (s.Kind == "ultimate") return VkName(keyAlt) + "+" + VkName(KeyOf(s));
+        if (s.Kind == "ultimate")
+        {
+            int uk = KeyOf(s);
+            if (uk == 0) return "";
+            if (ultMode == 1) return VkName(uk);
+            return VkName(keyAlt) + "+" + VkName(uk);
+        }
         return KeyOf(s) == 0 ? "" : VkName(KeyOf(s));
     }
 
@@ -827,7 +856,7 @@ class Overlay : Form
             if (i2 < 0 || i2 >= steps.Count) continue;
             var s = steps[i2];
             int k = KeyOf(s); if (k > 0 && k < 256) prevDown[k] = W.Down(k);
-            if (s.Kind == "ultimate" && keyAlt > 0 && keyAlt < 256) prevDown[keyAlt] = W.Down(keyAlt);
+            if (s.Kind == "ultimate" && ultMode == 0 && keyAlt > 0 && keyAlt < 256) prevDown[keyAlt] = W.Down(keyAlt);
         }
     }
 
@@ -849,7 +878,10 @@ class Overlay : Form
                   .Append(",\"note\":\"").Append(J.Esc(st.Note)).Append("\"")
                   .Append(",\"ms\":").Append(st.Ms).Append('}');
             }
-            sb.Append("]}");
+            // 接管端口时把这些设置一起带过去，新实例不至于退回 Alt 模式再等页面重推
+            sb.Append("],\"ultMode\":").Append(ultMode)
+              .Append(",\"ultKeys\":[").Append(ultKeys[0]).Append(',').Append(ultKeys[1])
+              .Append(',').Append(ultKeys[2]).Append(',').Append(ultKeys[3]).Append("]}");
             return sb.ToString();
         }
     }
@@ -1244,7 +1276,25 @@ class Overlay : Form
                 case "ultimate":
                     {
                         int k = KeyOf(st);
-                        bool down = W.Down(keyAlt) && W.Down(k);
+                        if (k == 0)
+                        {
+                            // 没键可用（ultMode=2、号位越界、或这一位被设空了）：
+                            // 给 1.5 秒让人看清是哪一步，然后自动往下走，不然整条轴卡死在这里
+                            if (skipLitAt == DateTime.MinValue)
+                            {
+                                skipLitAt = DateTime.Now; litAt = DateTime.Now;
+                                Log("ult idx=" + idx + " slot=" + st.Slot + " 没有可用按键（ultMode=" + ultMode + "），1.5 秒后自动跳过");
+                            }
+                            else if (ElapsedMs(skipLitAt) >= 1500)
+                            {
+                                skipLitAt = DateTime.MinValue;
+                                Log("ult auto-skip idx=" + idx);
+                                Advance(); return;
+                            }
+                            break;
+                        }
+                        // alt 模式要同时按住修饰键；F 键模式直接按 ultKeys 那一位
+                        bool down = (ultMode == 1) ? W.Down(k) : (W.Down(keyAlt) && W.Down(k));
                         if (down)
                         {
                             if (holdStart == DateTime.MinValue) holdStart = DateTime.Now;
