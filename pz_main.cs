@@ -241,6 +241,35 @@ static class W
         static readonly object lk = new object();
         static readonly bool[] down = new bool[256];
         static readonly int[] hits = new int[256];
+        // 按住时长：游戏放大招时会播放过场动画、把键盘独占掉，GetAsyncKeyState 那一刻读不到按下，
+        // 但低级键盘钩子照样能收到 down / up 事件，用它自己算时长最准。
+        // downAt = 这次按下的时刻（ms），lastHeld = 上一次按住的总时长，downSeq = 按下次数（用来分辨"这次按下"和"上一次")  
+        // downAt / lastHeld 用 KBDLLHOOKSTRUCT.time（事件真实时间，GetTickCount 基准）而不是回调处理时刻：
+        // 界面线程忙的时候回调会晚到几百毫秒，用处理时刻会把 120ms 的短按数成 300ms。
+        static readonly int[] downAt = new int[256];
+        static readonly int[] lastHeld = new int[256];
+        static readonly int[] downSeq = new int[256];
+
+        // 这次按住的毫秒数：还按着就是「到现在多久」，松了就是「上次一共按了多久」
+        public static int HeldMs(int vk)
+        {
+            if (vk <= 0 || vk >= 256) return 0;
+            lock (lk)
+            {
+                if (!down[vk]) return lastHeld[vk];
+                int d = unchecked(Environment.TickCount - downAt[vk]);
+                // 8 秒还没收到抬起 → 多半是按键抬起事件被游戏吞了，当成已松手，免得一直挂着
+                if (d < 0 || d > 8000) { down[vk] = false; lastHeld[vk] = d < 0 ? 0 : d; return lastHeld[vk]; }
+                return d;
+            }
+        }
+
+        // 按下次数：用来判断「这次按下」是不是本步开始之后才发生的（防止上一步的残留时长直接算过关）
+        public static int DownSeq(int vk)
+        {
+            if (vk <= 0 || vk >= 256) return 0;
+            lock (lk) return downSeq[vk];
+        }
         static int wheel;            // 累计滚轮格数（上滚 +1，下滚 -1）
 
         public static string Status = "not installed";
@@ -287,8 +316,27 @@ static class W
 
         static void Mark(int vk, bool dn)
         {
+            Mark(vk, dn, Environment.TickCount);
+        }
+
+        static void Mark(int vk, bool dn, int t)
+        {
             if (vk <= 0 || vk >= 256) return;
-            lock (lk) { if (dn && !down[vk]) { if (hits[vk] < 1000) hits[vk]++; } down[vk] = dn; }
+            lock (lk)
+            {
+                if (dn && !down[vk])
+                {
+                    if (hits[vk] < 1000) hits[vk]++;
+                    downAt[vk] = t;
+                    if (downSeq[vk] < int.MaxValue) downSeq[vk]++;
+                }
+                else if (!dn && down[vk])
+                {
+                    int d = unchecked(t - downAt[vk]);
+                    lastHeld[vk] = d < 0 ? 0 : d;
+                }
+                down[vk] = dn;
+            }
         }
 
         static IntPtr KbCallback(int code, IntPtr wParam, IntPtr lParam)
@@ -301,12 +349,12 @@ static class W
                     if (w == WM_KEYDOWN || w == WM_SYSKEYDOWN)
                     {
                         KBDLLHOOKSTRUCT d = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                        Mark(d.vkCode, true);
+                        Mark(d.vkCode, true, d.time);
                     }
                     else if (w == WM_KEYUP || w == WM_SYSKEYUP)
                     {
                         KBDLLHOOKSTRUCT d = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                        Mark(d.vkCode, false);
+                        Mark(d.vkCode, false, d.time);
                     }
                 }
             }
@@ -421,11 +469,12 @@ class Overlay : Form
     int[] keySlots = new int[] { 0x31, 0x32, 0x33, 0x34 };
     int keyCombo = 0x45, keyAlt = 0x12, keyNormal = 0x01;
     // ---- 大招（ultimate）触发方式：两套键二选一 ----
-    // ultMode = 0 → Alt + 号位键（keyAlt + keySlots），老行为，默认
-    // ultMode = 1 → 直接按 F1~F4（ultKeys[号位-1]），不需要修饰键
+    // ultMode = 0 → Alt + 号位键（keyAlt + keySlots）
+    // ultMode = 1 → 长按号位键（和游戏一致：点一下是战技，按住 0.3 秒是终结技），默认
     // ultMode = 2 → 键盘不接管大招（页面上照常显示，到时自动跳过）
+    // ultMode = 3 → 直接按 F1~F4（ultKeys[号位-1]），不需要修饰键
     // ultKeys 里某一格 = 0 表示那个号位禁用；用一套时另一套留着也不会生效。
-    int ultMode = 0;
+    int ultMode = 1;
     int[] ultKeys = new int[] { 0x70, 0x71, 0x72, 0x73 };
     int[] padSlots = new int[] { 0x4000, 0x8000, 0x2000, 0x1000 };
     int padCombo = 0x0080, padMod = 0x0040, padUltMod = 0x0080;
@@ -473,6 +522,42 @@ class Overlay : Form
     DateTime lastNormalAt = DateTime.MinValue;   // 上一次被识别的普攻按键时间
     bool[] prevDown = new bool[256];
     int lastEdgeHits;
+    // 长按号位键模式下，记着这一步第一次进来看见的状态：如果刚切到这一步时键已经按着
+    // （上一步是按住的没松手），就得等松手重新按才算，不然会一按住连过两步
+    int ultStepMark = -1;
+    bool ultNeedRelease;
+    int ultSeq0;                 // 进本步那一刻的按下次数快照：只有「本步开始之后的新按下」才认
+
+    // ---- 命中计数（音游模式靠它提速）----
+    // 页面在音游模式下每 60ms GET 一次根路径，读 hitCount / hitKind：
+    // 数字变了就当玩家刚按中一下，按 kind 决定这次升几档（见 可视化排轴器.html 的 ymOnPress：
+    // heavy +1 档、combo/battle +2 档、ultimate +4 档）。
+    // 以前这两个字段根本不存在，页面读到的永远是 undefined —— 现场表现就是
+    // 「音游模式下按技能，倍率一点不涨，只有调试用的 ymHit() 能动」。
+    // 现在真实按键每被识别一次就 +1，先记数再走原来的推进逻辑，两者互不影响。
+    int hitSeq;
+    string hitKindNow = "";
+    DateTime hitLogAt = DateTime.MinValue;
+
+    public int HitCount { get { lock (sync) return hitSeq; } }
+    public string HitKind { get { lock (sync) return hitKindNow; } }
+
+    void MarkHit(string kind)
+    {
+        lock (sync) { hitSeq++; hitKindNow = kind ?? ""; }
+        if (RhythmMode)
+        {
+            SetJudge(kind);                 // v1.28.0：命中就弹 HIT / COMBO / ULT / HEAVY
+            comboCount++; comboAt = DateTime.Now; fxAt = comboAt;   // 连击航道 + 命中射线
+            if (kind == "ultimate") ultAt = comboAt;                // 大招冲击波 + ULTIMATE 大字
+        }
+        // 一个技能连按几下时日志别刷屏：500ms 内只记第一行
+        if (hitLogAt == DateTime.MinValue || ElapsedMs(hitLogAt) >= 500)
+        {
+            hitLogAt = DateTime.Now;
+            Log("hit #" + hitSeq + " kind=" + (kind ?? ""));
+        }
+    }
 
     double scale = 1.0;
     double lastW = 200, lastH = 60;
@@ -567,7 +652,11 @@ class Overlay : Form
             {
                 var root = J.Obj(J.Parse(text));
                 if (root == null) { Log("apply json fail: 不是对象"); return; }
-                dirty = true;
+                // v1.28.5：beat 是 15Hz 的高频心跳（页面 66ms 推一次）。
+                // 以前每条请求都 dirty=true，exe 就每 66ms 整条 layered window 重画一次，
+                // 游戏里表现为音乐发顿、点设置卡一下。纯 beat 请求交给下面的分支按需置 dirty。
+                bool beatOnly = (root.Count == 1 && root.ContainsKey("beat"));
+                if (!beatOnly) dirty = true;
 
                 string cmd = J.S(root, "cmd", "");
                 if (cmd == "bye")
@@ -648,7 +737,7 @@ class Overlay : Form
                 keyCombo = J.I(root, "keyCombo", keyCombo);
                 keyAlt = J.I(root, "keyAlt", keyAlt);
                 keyNormal = J.I(root, "keyNormal", keyNormal);
-                if (root.ContainsKey("ultMode")) ultMode = Math.Max(0, Math.Min(2, J.I(root, "ultMode", ultMode)));
+                if (root.ContainsKey("ultMode")) ultMode = Math.Max(0, Math.Min(3, J.I(root, "ultMode", ultMode)));
                 ultKeys = J.IA(root, "ultKeys", ultKeys);
                 if (ultKeys == null || ultKeys.Length != 4) ultKeys = new int[] { 0x70, 0x71, 0x72, 0x73 };
                 for (int ui = 0; ui < ultKeys.Length; ui++)
@@ -663,6 +752,15 @@ class Overlay : Form
                 padCombo = J.I(root, "padCombo", padCombo);
                 padMod = J.I(root, "padMod", padMod);
                 padUltMod = J.I(root, "padUltMod", padUltMod);
+                if (root.ContainsKey("beat"))
+                {
+                    // 只有能量真的跳了才记时间并重画；静止段落里这几百条请求就等于零开销
+                    int nb = Math.Max(0, Math.Min(255, J.I(root, "beat", beatVal)));
+                    if (beatAt == DateTime.MinValue || Math.Abs(nb - beatVal) >= 3)
+                    {
+                        beatVal = nb; beatAt = DateTime.Now; dirty = true;
+                    }
+                }
 
                 var arr = J.Arr(root.ContainsKey("steps") ? root["steps"] : null);
                 if (arr != null)
@@ -765,9 +863,9 @@ class Overlay : Form
         if (s.Kind == "normal") return keyNormal;
         if (s.Kind == "ultimate")
         {
-            // 大招两套键：Alt+号位（keySlots）或 F1~F4（ultKeys），ultMode 决定用哪套
+            // ultMode 0 = Alt+号位；1 = 长按号位键（和战技同一个键，靠按住时长区分）；3 = F1~F4
             if (ultMode == 2 || s.Slot < 1) return 0;
-            if (ultMode == 1) return (s.Slot <= ultKeys.Length) ? ultKeys[s.Slot - 1] : 0;
+            if (ultMode == 3) return (s.Slot <= ultKeys.Length) ? ultKeys[s.Slot - 1] : 0;
             return (s.Slot <= keySlots.Length) ? keySlots[s.Slot - 1] : 0;
         }
         if (s.Slot >= 1 && s.Slot <= keySlots.Length) return keySlots[s.Slot - 1];
@@ -825,7 +923,9 @@ class Overlay : Form
         {
             int uk = KeyOf(s);
             if (uk == 0) return "";
-            if (ultMode == 1) return VkName(uk);
+            // 长按号位键：卡上写「长按1」，不然和同一号位的战技长得一模一样
+            if (ultMode == 1) return "长按" + VkName(uk);
+            if (ultMode == 3) return VkName(uk);
             return VkName(keyAlt) + "+" + VkName(uk);
         }
         return KeyOf(s) == 0 ? "" : VkName(KeyOf(s));
@@ -996,6 +1096,7 @@ class Overlay : Form
         else
         {
             idx = 0; finished = false; litAt = DateTime.Now; skipLitAt = DateTime.MinValue;
+            ultStepMark = -1;   // 回到第一步时重新初始化长按判定（第一步就是大招时也要等松手）
             Log("auto loop: restart from step 0");
         }
         Render();
@@ -1246,7 +1347,7 @@ class Overlay : Form
                 bool hit = need != 0
                     && (padNow & need) == need
                     && (mod == 0 || (padNow & mod) == mod);
-                if (hit) { Log("pad hit idx=" + idx + " vk=0x" + need.ToString("X2")); Advance(); return; }
+                if (hit) { Log("pad hit idx=" + idx + " vk=0x" + need.ToString("X2")); MarkHit(st.Kind); Advance(); return; }
             }
 
             switch (st.Kind)
@@ -1270,12 +1371,23 @@ class Overlay : Form
                             if (skipLitAt == DateTime.MinValue) { skipLitAt = DateTime.Now; litAt = DateTime.Now; }
                             else if (ElapsedMs(skipLitAt) >= 900) { skipLitAt = DateTime.MinValue; Advance(); return; }
                         }
-                        else if (Edge(keyCombo)) { Advance(); return; }
+                        else if (Edge(keyCombo)) { MarkHit("combo"); Advance(); return; }
                         break;
                     }
                 case "ultimate":
                     {
                         int k = KeyOf(st);
+                        // 长按不走点按计数：这里的按下不能留在 frameHits 里，否则下一步（同一个号位键）
+                        // 一进来就被当成"新按下"直接放过。prevDown 也一起压成 true —— Edge 的第二条路
+                        // 是 GetAsyncKeyState 的上升沿，手指还按着时会从 false 跳到 true 再把下一步秒过。
+                        if (k > 0 && k < 256) { frameHits[k] = 0; prevDown[k] = true; }
+                        if (ultStepMark != idx)
+                        {
+                            ultStepMark = idx;
+                            holdStart = DateTime.MinValue;
+                            ultNeedRelease = (k > 0 && (W.Down(k) || W.Hook.Down(k)));
+                            ultSeq0 = W.Hook.DownSeq(k);
+                        }
                         if (k == 0)
                         {
                             // 没键可用（ultMode=2、号位越界、或这一位被设空了）：
@@ -1293,12 +1405,31 @@ class Overlay : Form
                             }
                             break;
                         }
-                        // alt 模式要同时按住修饰键；F 键模式直接按 ultKeys 那一位
-                        bool down = (ultMode == 1) ? W.Down(k) : (W.Down(keyAlt) && W.Down(k));
+                        // alt 模式要同时按住修饰键；长按号位 / F 键模式直接按那一位
+                        bool down = (ultMode == 0) ? (W.Down(keyAlt) && W.Down(k)) : W.Down(k);
+                        if (ultNeedRelease)
+                        {
+                            // 跨步按住（上一步的大招还没松手）：等真的松开再开始数这一步。
+                            // 判据同时看钩子，游戏把键盘独占、GetAsyncKeyState 读不到时也不会卡在「等松手」。
+                            if (!down && !W.Hook.Down(k)) { ultNeedRelease = false; ultSeq0 = W.Hook.DownSeq(k); }
+                            break;
+                        }
+                        // 主路径：用低级键盘钩子自己数的按住时长。
+                        // 游戏放大招时会播过场动画把键盘独占掉，那两三秒里 GetAsyncKeyState 全是 0，
+                        // 老写法 holdStart 被反复清零 → 按键明明按了却不算数。钩子照样能收到 down / up。
+                        int held = W.Hook.HeldMs(k);
+                        if (ultMode == 0) { int ha = W.Hook.HeldMs(keyAlt); if (ha < held) held = ha; }
+                        if (W.Hook.DownSeq(k) > ultSeq0 && held >= holdMinMs)
+                        {
+                            holdStart = DateTime.MinValue;
+                            Log("ult complete idx=" + idx + " held=" + held + "ms (hook)");
+                            MarkHit("ultimate"); Advance(); return;
+                        }
                         if (down)
                         {
+                            // 兜底：钩子没装上（或游戏连钩子都吞了）时还是按老办法数连续按住
                             if (holdStart == DateTime.MinValue) holdStart = DateTime.Now;
-                            if (ElapsedMs(holdStart) >= holdMinMs) { holdStart = DateTime.MinValue; Log("ult complete idx=" + idx); Advance(); return; }
+                            if (ElapsedMs(holdStart) >= holdMinMs) { holdStart = DateTime.MinValue; Log("ult complete idx=" + idx + " (holdStart)"); MarkHit("ultimate"); Advance(); return; }
                         }
                         else
                         {
@@ -1335,6 +1466,7 @@ class Overlay : Form
                                     + " run=" + NormalRunInfo(idx) + " hits=" + lastEdgeHits
                                     + " hook=" + W.Hook.Status);
                             }
+                            MarkHit(st.Kind);
                             Advance(); return;
                         }
                         break;
@@ -1410,7 +1542,13 @@ class Overlay : Form
             string k = steps[idx].Kind;
             anim = k == "wait" || k == "heavy" || (k == "ultimate" && holdStart != DateTime.MinValue);
         }
-        if (!dirty && !interactive && !(anim && ElapsedMs(lastRenderAt) >= 100)) return;
+        // 判定弹字没走完就继续刷（音游模式 30fps，普通条还是 10fps）
+        if (!anim && RhythmMode && (scrollAnimating
+                || (judgeAt != DateTime.MinValue && ElapsedMs(judgeAt) < 720)
+                || (comboCount > 0 && ElapsedMs(comboAt) < 800)
+                || (fxAt != DateTime.MinValue && ElapsedMs(fxAt) < 340)
+                || (ultAt != DateTime.MinValue && ElapsedMs(ultAt) < 920))) anim = true;
+        if (!dirty && !interactive && !(anim && ElapsedMs(lastRenderAt) >= (RhythmMode ? 33 : 100))) return;
         dirty = false;
         lastRenderAt = DateTime.Now;
         RenderNow();
@@ -1419,6 +1557,8 @@ class Overlay : Form
     void RenderNow()
     {
         if (!IsHandleCreated) return;
+        // v1.28.0：音游模式走原版 v2.6 那套跑道渲染（刻度尺 / 播放头 / 判定字 / 连击航道）
+        if (RhythmMode) { RenderRhythm(); return; }
         int n = steps.Count;
         int visible = n == 0 ? 1 : Math.Min(n, 14);
         int first = 0;
@@ -1509,6 +1649,466 @@ class Overlay : Form
         p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         p.CloseFigure();
         return p;
+    }
+
+    // ===================== v1.28.0：音游模式渲染（照原版 v2.6 重画）=====================
+    // 原版「音游悬浮条.exe」是 159744B 的独立程序，窗口宽 = slots*(CARD_W+GAP)+24、
+    // 高 = CARD_H+24+16+Foot+ComboLane（scale=2.45、12 槽时实测 2148x442）。
+    // 这里把它的尺寸、配色、顶部刻度尺、播放头、判定弹字搬过来；
+    // 只在 rhythm 模式下走这条路，普通排轴条一行都不动。
+    public static volatile bool RhythmMode;
+    const int R_CARD_W = 62, R_CARD_H = 84, R_GAP = 10, R_MAR = 12, R_TOP = 24, R_LINE = 16, R_FOOT = 34, R_LANE = 46;
+
+    // 跑道滚动（原版 UpdateCardX + SpringStep 的简化版）
+    double scroll, scrollVel;
+    bool scrollAnimating;
+    int comboCount;
+    DateTime comboAt = DateTime.MinValue;
+    DateTime fxAt = DateTime.MinValue;
+    DateTime ultAt = DateTime.MinValue;
+    int beatVal;                       // 页面每 50ms 推一次的音乐低频能量 0~255
+    DateTime beatAt = DateTime.MinValue;
+    string judgeText = "";
+    DateTime judgeAt = DateTime.MinValue;
+
+    // 判定字：原版 PopJudgeText 的对应物（battle→HIT / combo→COMBO / ultimate→ULT / heavy→HEAVY）
+    void SetJudge(string kind)
+    {
+        string t = kind == "battle" ? "HIT"
+                 : kind == "combo" ? "COMBO"
+                 : kind == "ultimate" ? "ULT"
+                 : kind == "heavy" ? "HEAVY" : "";
+        if (t.Length == 0) return;
+        judgeText = t;
+        judgeAt = DateTime.Now;
+        dirty = true;
+    }
+
+    void RenderRhythm()
+    {
+        if (!IsHandleCreated) return;
+        int n = steps.Count;
+
+        int cw = (int)Math.Round(R_CARD_W * scale), ch = (int)Math.Round(R_CARD_H * scale);
+        int gap = (int)Math.Round(R_GAP * scale);
+        int foot = (int)Math.Round(R_FOOT * scale), lane = (int)Math.Round(R_LANE * scale);
+        const int mar = R_MAR, top = R_TOP, line = R_LINE;
+
+        int slots = n <= 0 ? 8 : Math.Min(12, Math.Max(4, n));
+        int bw = slots * (cw + gap) + mar * 2;
+        int bh = top + ch + line + foot + lane;
+
+        if (posX < 0 || posY < 0)
+        {
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            posX = wa.X + (wa.Width - bw) / 2;
+            posY = wa.Y + (int)(wa.Height * 0.62);
+        }
+
+        // 还没收到排轴数据：没亮过就不亮；亮过就保持，别让一次空推送把条吃掉。
+        if (n == 0)
+        {
+            if (!everShown) { if (Visible) Hide(); return; }
+            if (Visible) return;
+        }
+
+        // 内容总宽 + 滚动目标：把当前步滚到窗口正中（原版 CenterSlotPx）
+        double contentW = mar * 2 + n * (cw + gap) - gap;
+        double maxScroll = Math.Max(0, contentW - bw);
+        double tgt;
+        if (contentW <= bw) tgt = 0;
+        else tgt = Math.Max(0, Math.Min(maxScroll, mar + idx * (cw + gap) + cw / 2.0 - bw / 2.0));
+
+        // 弹簧：30fps 下 0.30/0.70 约 200ms 收敛，跟原版手感接近
+        scrollVel += (tgt - scroll) * 0.30;
+        scrollVel *= 0.70;
+        scroll += scrollVel;
+        scrollAnimating = Math.Abs(tgt - scroll) > 0.4 || Math.Abs(scrollVel) > 0.4;
+        if (!scrollAnimating) { scroll = tgt; scrollVel = 0; }
+
+        using (var bmp = new Bitmap(bw, bh, PixelFormat.Format32bppArgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Color.Transparent);
+
+                // 整条淡底（沿用 page 的 barAlpha，原版条也是半透明跑道）
+                int bgA = Math.Max(70, Math.Min(255, barAlpha * 255 / 100));
+                using (var b = new SolidBrush(Color.FromArgb(bgA, 14, 16, 22)))
+                    g.FillRectangle(b, 0, 0, bw, bh);
+
+                // 1) 顶部节拍刻度尺：一排黄色短线
+                int beatLive = (beatAt != DateTime.MinValue && ElapsedMs(beatAt) < 400) ? beatVal : 0;
+                int tickA = 140 + beatLive * 90 / 255;   // 130~230：跟着音乐低频亮
+                using (var pen = new Pen(Color.FromArgb(tickA, 255, 245, 0), 1f))
+                {
+                    int stp = Math.Max(6, (int)Math.Round(20 * scale));
+                    int hh = Math.Max(4, (int)Math.Round((7 + beatLive / 60.0) * scale));
+                    for (int x = mar; x < bw - mar; x += stp)
+                        g.DrawLine(pen, x, 3, x, 3 + hh);
+                }
+
+                // 2) 卡片
+                for (int si = 0; si < n; si++)
+                {
+                    double fx = mar + si * (cw + gap) - scroll;
+                    if (fx + cw < -2 || fx > bw + 2) continue;   // 屏外的卡不画
+                    DrawCardRhythm(g, steps[si], si, new Rectangle((int)Math.Round(fx), top, cw, ch), cw, ch);
+                }
+
+                // 3) 轨道线（卡下方 16px 带里的一条白细线）
+                using (var pen = new Pen(Color.FromArgb(60, 240, 242, 238), 1f))
+                    g.DrawLine(pen, mar, top + ch + line / 2, bw - mar, top + ch + line / 2);
+
+                // 4) 连击航道（原版 ComboLane：46*scale 高的圆角深条）
+                var laneRect = new Rectangle(mar, top + ch + line + foot, bw - mar * 2, Math.Max(6, lane - 2));
+                using (var lb = new SolidBrush(Color.FromArgb(90, 60, 66, 78)))
+                using (var lp = Round(laneRect, Math.Max(2, (int)(8 * scale))))
+                    g.FillPath(lb, lp);
+                using (var pen = new Pen(Color.FromArgb(120, 88, 96, 112), 1f))
+                using (var lp2 = Round(laneRect, Math.Max(2, (int)(8 * scale))))
+                    g.DrawPath(pen, lp2);
+                DrawComboLaneRhythm(g, laneRect);   // v1.28.0 P1：连击数 + 热度
+                DrawWaveRhythm(g, laneRect);        // v1.28.0 P2：超载波形（beat 驱动）
+
+                // 5) 脚注：当前步提示（原版 FootTop + 干员头像）
+                DrawFootRhythm(g, bw, bh, foot, lane);
+
+                // 6) 播放头竖线：压在当前卡正中，贯穿刻度到航道
+                if (idx >= 0 && idx < n)
+                {
+                    int hx = (int)Math.Round(Math.Min(bw - mar, Math.Max(mar, mar + idx * (cw + gap) - scroll + cw / 2.0)));
+                    using (var pen = new Pen(Color.FromArgb(215, 240, 244, 250), Math.Max(1f, (float)(1.6 * scale))))
+                    {
+                        g.DrawLine(pen, hx, 2, hx, top + ch + line);
+                    }
+                    using (var pen2 = new Pen(Color.FromArgb(150, 240, 244, 250), 1f))
+                        g.DrawLine(pen2, hx - (int)(6 * scale), top + ch + line / 2, hx + (int)(6 * scale), top + ch + line / 2);
+                }
+
+                // 6.5) 命中射线 + 判定弹字：都以播放头为锚点
+                if (idx >= 0 && idx < n)
+                {
+                    int hx2 = (int)Math.Round(Math.Min(bw - mar, Math.Max(mar, mar + idx * (cw + gap) - scroll + cw / 2.0)));
+                    DrawHitFxRhythm(g, hx2, top + ch / 2);
+                    DrawUltBlastRhythm(g, hx2, top + ch / 2, ch);   // v1.28.0 P2：大招冲击波
+                    DrawJudgeRhythm(g, hx2, top, ch);
+                }
+                else DrawJudgeRhythm(g, bw / 2, top, ch);
+
+                if (interactive)
+                {
+                    using (var f = new Font("Microsoft YaHei UI", 8f * (float)scale))
+                    using (var b = new SolidBrush(Color.FromArgb(230, 255, 210, 120)))
+                        g.DrawString("拖动移动 · [ ] 缩放", f, b, 6, bh - 14 * (float)scale);
+                }
+            }
+            if (dumpPath != null) { try { bmp.Save(dumpPath, ImageFormat.Png); Log("dump ok " + bw + "x" + bh); } catch (Exception e) { Log("dump fail " + e.Message); } dumpPath = null; }
+            Present(bmp, bw, bh);
+            if (!W.Hook.Ready) W.Hook.Install();
+            if (!SuppressShow && !manualHide) { if (!Visible) Show(); everShown = true; }
+            else if (Visible) Hide();
+            W.SetWindowPos(Handle, W.HWND_TOPMOST, 0, 0, 0, 0,
+                W.SWP_NOMOVE | W.SWP_NOSIZE | W.SWP_NOACTIVATE);
+        }
+    }
+
+    void DrawJudgeRhythm(Graphics g, int cx, int top, int ch)
+    {
+        if (judgeAt == DateTime.MinValue) return;
+        long el = ElapsedMs(judgeAt);
+        if (el >= 700) { judgeAt = DateTime.MinValue; return; }
+        double p = el / 700.0;
+        int a = Math.Max(0, (int)(255 * (1 - p * p)));
+        int dy = -(int)(16 * scale * p);
+        using (var f = new Font("Microsoft YaHei UI", (float)(15 * scale), FontStyle.Bold))
+        using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            var rect = new RectangleF(cx - 180, top + ch * 0.30f + dy, 360, ch * 0.45f);
+            using (var sb = new SolidBrush(Color.FromArgb(a / 3, 12, 20, 0)))
+            using (var eb = new SolidBrush(Color.FromArgb(a * 9 / 10, 62, 44, 0)))
+            using (var fb = new SolidBrush(Color.FromArgb(a, 255, 240, 0)))
+            {
+                var sh = rect; sh.Offset(0, Math.Max(1f, 2.2f * (float)scale));
+                var ed = rect; ed.Offset(0, Math.Max(1f, 1.1f * (float)scale));
+                g.DrawString(judgeText, f, sb, sh, sf);
+                g.DrawString(judgeText, f, eb, ed, sf);
+                g.DrawString(judgeText, f, fb, rect, sf);
+            }
+        }
+        dirty = true;   // 动画还没走完，继续刷新
+    }
+
+    // v1.28.0 P1：连击航道内容（原版 DrawComboLane 的简化版：标题 + 数字 + 热度填充）
+    void DrawComboLaneRhythm(Graphics g, Rectangle laneRect)
+    {
+        if (comboCount > 0 && ElapsedMs(comboAt) > 3000) comboCount = 0;   // 3 秒没命中就断连
+
+        long age = comboAt == DateTime.MinValue ? 99999 : ElapsedMs(comboAt);
+        double pulse = (comboCount > 0 && age < 800) ? 1.0 + 0.35 * (1 - age / 800.0) : 1.0;
+
+        // 热度：<10 金黄，10~24 橙，>=25 红
+        Color hot;
+        if (comboCount >= 25) hot = Color.FromArgb(255, 232, 64, 74);
+        else if (comboCount >= 10) hot = Color.FromArgb(255, 255, 138, 0);
+        else hot = Color.FromArgb(255, 255, 240, 0);
+
+        // 热度填充条：0~40 连击从空填满
+        int maxW = laneRect.Width - (int)(8 * scale);
+        int fill = (int)Math.Round(maxW * Math.Min(1.0, comboCount / 40.0));
+        if (fill > 2)
+        {
+            using (var b = new SolidBrush(Color.FromArgb(70, hot.R, hot.G, hot.B)))
+            using (var lp = Round(new Rectangle(laneRect.X + 3, laneRect.Y + 3, Math.Min(fill, maxW), laneRect.Height - 6), Math.Max(2, (int)(6 * scale))))
+                g.FillPath(b, lp);
+        }
+
+        using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            int pad = (int)(11 * scale);
+            // 标题
+            using (var f = new Font("Microsoft YaHei UI", (float)(7.5 * scale), FontStyle.Bold))
+            using (var b = new SolidBrush(Color.FromArgb(215, 255, 240, 0)))
+                g.DrawString("COMBO", f, b, new RectangleF(laneRect.X + pad, laneRect.Y, laneRect.Width, laneRect.Height), sf);
+
+            // 数字（命中瞬间弹一下）
+            using (var f = new Font("Consolas", (float)(15 * scale * pulse), FontStyle.Bold))
+            using (var sd = new SolidBrush(Color.FromArgb(130, 12, 20, 0)))
+            using (var b = new SolidBrush(comboCount > 0 ? hot : Color.FromArgb(120, 200, 204, 210)))
+            {
+                float nx = laneRect.X + pad + (float)(48 * scale);
+                var rr = new RectangleF(nx, laneRect.Y, laneRect.Width - pad - 48 * (float)scale, laneRect.Height);
+                var sh = rr; sh.Offset(Math.Max(1f, 1.6f * (float)scale), Math.Max(1f, 1.6f * (float)scale));
+                g.DrawString(comboCount > 0 ? comboCount.ToString() : "-", f, sd, sh, sf);
+                g.DrawString(comboCount > 0 ? comboCount.ToString() : "-", f, b, rr, sf);
+            }
+        }
+    }
+
+    // v1.28.0 P1：命中射线（原版 DrawHitFx 的简化版）
+    void DrawHitFxRhythm(Graphics g, int hx, int cy)
+    {
+        if (fxAt == DateTime.MinValue) return;
+        long el = ElapsedMs(fxAt);
+        if (el >= 340) { fxAt = DateTime.MinValue; return; }
+        double p = el / 340.0;
+        int a = Math.Max(0, (int)(210 * (1 - p)));
+        int r0 = (int)(11 * scale), r1 = (int)((26 + 42 * p) * scale);
+
+        using (var pen = new Pen(Color.FromArgb(a, 255, 245, 0), Math.Max(1f, (float)(1.5 * scale))))
+        {
+            g.DrawLine(pen, hx - r1, cy, hx - r0, cy);
+            g.DrawLine(pen, hx + r0, cy, hx + r1, cy);
+        }
+        using (var pen2 = new Pen(Color.FromArgb(Math.Max(0, a * 7 / 10), 240, 242, 238), 1f))
+        {
+            int d0 = (int)(r0 * 1.3), d1 = (int)(r1 * 1.5);
+            g.DrawLine(pen2, hx - d1, cy - d1, hx - d0, cy - d0);
+            g.DrawLine(pen2, hx + d0, cy - d0, hx + d1, cy - d1);
+            g.DrawLine(pen2, hx - d1, cy + d1, hx - d0, cy + d0);
+            g.DrawLine(pen2, hx + d0, cy + d0, hx + d1, cy + d1);
+        }
+    }
+
+    // v1.28.0 P2：大招冲击波 + ULTIMATE 大字（原版 DrawUltBlast 的简化版）
+    void DrawUltBlastRhythm(Graphics g, int hx, int cy, int ch)
+    {
+        if (ultAt == DateTime.MinValue) return;
+        long el = ElapsedMs(ultAt);
+        if (el >= 920) { ultAt = DateTime.MinValue; return; }
+        double p = el / 920.0;
+
+        // 三层冲击波圆环，错峰扩散
+        for (int i = 0; i < 3; i++)
+        {
+            double q = p - i * 0.13;
+            if (q <= 0 || q >= 1) continue;
+            int rr = (int)(ch * 0.30 + ch * 1.15 * q);
+            int a = (int)(210 * (1 - q) * (1 - q));
+            if (a <= 4) continue;
+            using (var pen = new Pen(Color.FromArgb(a, 255, 245, 0), Math.Max(1f, (float)((3.2 - 2.0 * q) * scale))))
+                g.DrawEllipse(pen, hx - rr, cy - rr, rr * 2, rr * 2);
+        }
+
+        // U L T I M A T E
+        double grow = Math.Min(1.0, p * 2.4);
+        float sz = (float)((0.62 + 0.55 * grow) * 14 * scale);
+        int ta = p < 0.62 ? 255 : Math.Max(0, (int)(255 * (1 - (p - 0.62) / 0.38)));
+        if (ta <= 0) return;
+        using (var f = new Font("Arial Black", sz, FontStyle.Bold, GraphicsUnit.Point))
+        using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+        {
+            var rect = new RectangleF(hx - ch * 1.6f, cy - ch * 0.24f, ch * 3.2f, ch * 0.48f);
+            using (var sd = new SolidBrush(Color.FromArgb(ta / 3, 20, 0, 0)))
+            using (var eb = new SolidBrush(Color.FromArgb(ta * 9 / 10, 120, 60, 0)))
+            using (var fb = new SolidBrush(Color.FromArgb(ta, 255, 245, 0)))
+            {
+                var sh = rect; sh.Offset(0, Math.Max(1f, 2.4f * (float)scale));
+                var ed = rect; ed.Offset(0, Math.Max(1f, 1.2f * (float)scale));
+                g.DrawString("U L T I M A T E", f, sd, sh, sf);
+                g.DrawString("U L T I M A T E", f, eb, ed, sf);
+                g.DrawString("U L T I M A T E", f, fb, rect, sf);
+            }
+        }
+    }
+
+    // v1.28.0 P2：超载波形（沿航道中线的一条正弦，振幅跟 beat 走）
+    void DrawWaveRhythm(Graphics g, Rectangle laneRect)
+    {
+        if (beatAt == DateTime.MinValue) return;
+        if (ElapsedMs(beatAt) > 500) return;
+        double amp = (laneRect.Height * 0.34) * (beatVal / 255.0);
+        if (amp < 0.8) return;
+        int step = 4;
+        int cnt = laneRect.Width / step + 2;
+        var pts = new PointF[cnt];
+        double ph0 = Environment.TickCount * 0.006;
+        double mid = laneRect.Y + laneRect.Height / 2.0;
+        for (int i = 0; i < cnt; i++)
+        {
+            double x = laneRect.X + i * step;
+            double ph = i * step * 0.06 + ph0;
+            pts[i] = new PointF((float)x, (float)(mid + Math.Sin(ph) * amp * (1 - 0.35 * Math.Sin(ph * 0.37))));
+        }
+        int a = (int)(90 + beatVal * 90 / 255);
+        using (var pen = new Pen(Color.FromArgb(a, 240, 244, 250), Math.Max(1f, (float)(1.3 * scale))))
+            g.DrawLines(pen, pts);
+    }
+
+    void DrawFootRhythm(Graphics g, int bw, int bh, int foot, int lane)
+    {
+        int y = bh - lane - foot;
+        if (foot < 10) return;
+        // 左端一个小圆环（原版的刷新图标位）
+        int rr = Math.Max(4, (int)(9 * scale));
+        int cx = R_MAR + rr, cy = y + foot / 2;
+        using (var pen = new Pen(Color.FromArgb(150, 235, 238, 242), Math.Max(1f, (float)(1.2 * scale))))
+            g.DrawArc(pen, cx - rr, cy - rr, rr * 2, rr * 2, 40, 280);
+
+        // 当前步提示
+        string tip = "";
+        if (idx >= 0 && idx < steps.Count)
+        {
+            var st = steps[idx];
+            if (!string.IsNullOrEmpty(st.Note)) tip = st.Note;
+            else if (st.Kind == "wait") tip = "等待 " + (st.Ms / 1000.0).ToString("0.0") + "s";
+            else if (st.Kind == "heavy") tip = "重击";
+            else if (st.Kind == "battle") tip = "战技";
+            else if (st.Kind == "combo") tip = "连携";
+            else if (st.Kind == "ultimate") tip = "终结技";
+            else if (st.Kind == "normal") tip = "普攻";
+        }
+        if (tip.Length == 0) tip = "等待排轴数据";
+        using (var f = new Font("Microsoft YaHei UI", (float)(10.5 * scale), FontStyle.Bold))
+        using (var b = new SolidBrush(Color.FromArgb(238, 255, 245, 0)))
+            g.DrawString(tip, f, b, cx + rr + (int)(6 * scale), cy - f.Height / 2f);
+    }
+
+    void DrawCardRhythm(Graphics g, Step st, int si, Rectangle r, int cw, int ch)
+    {
+        bool cur = si == idx;
+        bool done = si < idx;
+        int ca = Math.Max(0, Math.Min(255, cardAlpha * 255 / 100));
+        int alpha = done ? Math.Max(40, ca / 2) : ca;
+
+        // 原版卡底 (22,28,40) #161C28，完成态压暗
+        Color fill = Color.FromArgb(alpha, 22, 28, 40);
+        if (st.Kind == "wait") fill = Color.FromArgb(alpha, 26, 25, 18);
+        if (st.Kind == "heavy") fill = Color.FromArgb(alpha, 28, 20, 20);
+        if (st.Kind == "normal") fill = Color.FromArgb(alpha, 18, 24, 24);
+        if (cur) fill = Color.FromArgb(Math.Min(255, alpha + 24), 46, 50, 58);   // 当前步另一种卡底
+
+        int rad = Math.Max(3, (int)(9 * scale));
+        using (var b = new SolidBrush(fill))
+        using (var p = Round(r, rad))
+            g.FillPath(b, p);
+
+        Color edge;
+        float ew;
+        if (cur) { edge = Color.FromArgb(220, 255, 245, 0); ew = (float)(2 * scale); }            // 当前步金黄
+        else if (done) { edge = Color.FromArgb(110, 110, 195, 135); ew = 1f; }                     // 完成绿
+        else { edge = Color.FromArgb(150, 70, 76, 88); ew = 1f; }
+        using (var pen = new Pen(edge, ew))
+        using (var p = Round(r, rad))
+            g.DrawPath(pen, p);
+
+        // 干员头像 / kind 单字（卡片上部）
+        int icoSize = (int)Math.Round(34 * scale);
+        int icoX = r.X + (r.Width - icoSize) / 2;
+        int icoY = r.Y + (int)(7 * scale);
+        if (st.Bmp != null)
+        {
+            g.DrawImage(st.Bmp, new Rectangle(icoX, icoY, icoSize, icoSize));
+        }
+        else
+        {
+            string glyph = st.Kind == "wait" ? "等"
+                : st.Kind == "heavy" ? "重"
+                : st.Kind == "normal" ? "普"
+                : st.Kind == "combo" ? "携"
+                : st.Kind == "ultimate" ? "终"
+                : "战";
+            using (var f = new Font("Microsoft YaHei UI", (float)(11.5 * scale), FontStyle.Bold))
+            using (var b = new SolidBrush(Color.FromArgb(cur ? 235 : 170, 205, 214, 228)))
+                g.DrawString(glyph, f, b, new RectangleF(r.X, icoY, r.Width, icoSize),
+                    new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
+        }
+
+        // 键名 chip（原版用 Consolas 白字）
+        string key = KeyLabel(st);
+        if (!string.IsNullOrEmpty(key) && key.Length <= 6)
+        {
+            using (var kf = new Font("Consolas", Math.Max(5f, (float)(10 * scale * (key.Length > 3 ? 0.72 : 1.0))), FontStyle.Regular))
+            using (var kb = new SolidBrush(Color.FromArgb(cur ? 255 : 190, 255, 255, 255)))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            {
+                var kr = new RectangleF(r.X + 2, r.Y + ch * 0.52f, r.Width - 4, ch * 0.20f);
+                g.DrawString(key, kf, kb, kr, sf);
+            }
+        }
+        else if (!string.IsNullOrEmpty(key))
+        {
+            // 「重击」「左键」「等待」这类长标签：用小一号雅黑，别用 Consolas 硬塞
+            using (var kf = new Font("Microsoft YaHei UI", Math.Max(5f, (float)(7.5 * scale)), FontStyle.Bold))
+            using (var kb = new SolidBrush(Color.FromArgb(cur ? 255 : 190, 255, 255, 255)))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                g.DrawString(key, kf, kb, new RectangleF(r.X + 2, r.Y + ch * 0.52f, r.Width - 4, ch * 0.20f), sf);
+        }
+
+        // 底部一行小字（备注 / 等待时长）
+        string sub = st.Kind == "wait" ? ((st.Ms / 1000.0).ToString("0.0") + "s")
+                   : st.Kind == "heavy" ? "重击"
+                   : (st.Note ?? "");
+        if (!string.IsNullOrEmpty(sub))
+        {
+            using (var f = new Font("Microsoft YaHei UI", Math.Max(5f, (float)(7 * scale)), FontStyle.Regular))
+            using (var b = new SolidBrush(Color.FromArgb(cur ? 230 : 160, 226, 232, 244)))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                g.DrawString(sub, f, b, new RectangleF(r.X + 2, r.Y + ch * 0.74f, r.Width - 4, ch * 0.16f), sf);
+        }
+
+        // 完成勾 ✓（原版 DrawCheck：右上角，绿）
+        if (done)
+        {
+            using (var f = new Font("Segoe UI", Math.Max(5f, (float)(9 * scale)), FontStyle.Regular))
+            using (var b = new SolidBrush(Color.FromArgb(210, 120, 215, 155)))
+                g.DrawString("✓", f, b, r.Right - (int)(13 * scale), r.Y + (int)(1 * scale));
+        }
+
+        // 角标
+        if (st.BadgeBmp != null)
+        {
+            int bs = (int)Math.Round(16 * scale);
+            g.DrawImage(st.BadgeBmp, new Rectangle(r.Right - bs - (int)(2 * scale), r.Y + (int)(2 * scale), bs, bs));
+        }
+        else if (!string.IsNullOrEmpty(st.Badge) && st.Badge.Length <= 8)
+        {
+            using (var bf = new Font("Microsoft YaHei UI", Math.Max(5f, (float)(6.5 * scale)), FontStyle.Bold))
+            using (var bb = new SolidBrush(Color.FromArgb(220, 255, 214, 120)))
+                g.DrawString(st.Badge, bf, bb, r.X + 3 * (float)scale, r.Y + 1 * (float)scale);
+        }
     }
 
     void DrawCard(Graphics g, Step st, int si, Rectangle r, int cw, int ch)
@@ -1889,7 +2489,7 @@ static class Server
                     ov.Touch();
                     resp = "{\"ok\":true,\"name\":\"axis-overlay-pro\",\"ver\":\"pro1\",\"steps\":" + ov.StepCount +
                            ",\"idx\":" + ov.Index + ",\"scale\":" + ov.ScaleFactor.ToString("0.###") +
-                           ",\"elevated\":" + (Program.IsElevated() ? 1 : 0) + ",\"x\":" + ov.PosX + ",\"y\":" + ov.PosY + ",\"w\":" + ov.BarW + ",\"h\":" + ov.BarH + ",\"padButtons\":" + W.PadCache + ",\"hook\":\"" + W.Hook.Status.Replace("\"", "'") + "\",\"everShown\":" + (ov.ShownOnce ? 1 : 0) + ",\"hidden\":" + (ov.HiddenNow ? 1 : 0) + ",\"cur\":" + ov.CurJson() + "}";
+                           ",\"elevated\":" + (Program.IsElevated() ? 1 : 0) + ",\"x\":" + ov.PosX + ",\"y\":" + ov.PosY + ",\"w\":" + ov.BarW + ",\"h\":" + ov.BarH + ",\"padButtons\":" + W.PadCache + ",\"hook\":\"" + W.Hook.Status.Replace("\"", "'") + "\",\"everShown\":" + (ov.ShownOnce ? 1 : 0) + ",\"hidden\":" + (ov.HiddenNow ? 1 : 0) + ",\"hitCount\":" + ov.HitCount + ",\"hitKind\":\"" + (ov.HitKind ?? "").Replace("\"", "'") + "\",\"cur\":" + ov.CurJson() + "}";
                 }
                 var bytes = Encoding.UTF8.GetBytes(resp);
                 var sb = new StringBuilder();
@@ -2055,6 +2655,16 @@ static class Program
             Overlay.Log("接管完成：旧实例已让出，我继续");
         }
 
+        // v1.27.2：音游条正在跑时，双击 exe 不要再另起一条排轴条。
+        // 两条用的是不同互斥体，能同时活着、还画在同一个位置；而页面在音游模式下只跟音游条说话，
+        // 多起来的排轴条从头到尾没人连，120 秒后自退 —— 用户看到的就是「条闪一下又没了」。
+        if (!rhythm && openPage && RhythmAlive())
+        {
+            Overlay.Log("音游提示条正在运行（双击启动）：只打开页面，不再另起一条排轴条");
+            LaunchPage(dir);
+            return;
+        }
+
         // 我是唯一实例、又不是管理员 → 喊一次提权。
         // 喊之前先挂起显示：普通条不亮相，等提权实例接管后悄悄退出，屏幕上只留一条，没有空窗。
         if (locked && !meElev && !forcedDown)
@@ -2064,6 +2674,7 @@ static class Program
         }
 
         Overlay.Log("=== 可视化排轴器 启动 port=" + port + " 模式=" + (rhythm ? "rhythm" : "pro") + " elevated=" + (IsElevated() ? "1" : "0") + " ===");
+        Overlay.RhythmMode = rhythm;   // v1.28.0：决定这条走音游跑道渲染还是普通排轴条
         var ov = new Overlay(dir);
         bool haveSteps = false;
         // v1.25.1：接管来的状态优先于 UAC 带下来的启动包。
@@ -2088,6 +2699,20 @@ static class Program
 
         Application.Run(ov);
         Overlay.Log("=== 退出 ===");
+    }
+
+    // 音游条是否正持有它自己的互斥体。用互斥体而不是探端口：音游条遇到端口被占会往后顺延，
+    // 而且刚起来时 accept 线程还没就绪，探端口必然漏。
+    static bool RhythmAlive()
+    {
+        try
+        {
+            Mutex m;
+            Mutex.TryOpenExisting("AxisPlannerOverlayProRhythm", out m);
+            if (m != null) { m.Dispose(); return true; }
+        }
+        catch { }
+        return false;
     }
 
     // 主动把「唯一实例」这把锁交出去：提权实例起来接管时会先等它（WaitOne），
